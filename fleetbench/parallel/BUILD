@@ -1,6 +1,9 @@
 load("@fleetbench_pip_deps//:requirements.bzl", "requirement")
 
 # Parallel benchmark harness.
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
 
 package(default_visibility = ["//visibility:private"])
 
