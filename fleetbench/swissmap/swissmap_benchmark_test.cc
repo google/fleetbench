@@ -29,6 +29,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/node_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
@@ -40,6 +41,8 @@ namespace fleetbench {
 namespace {
 
 using ::testing::Contains;
+using ::testing::IsEmpty;
+using ::testing::Not;
 using ::testing::PrintToString;
 using ::testing::SizeIs;
 
@@ -215,5 +218,104 @@ TEST(SwissmapBenchmarkTest, RegistrationCountNamingAndGrouping) {
                               "64>/set_size:64/density:0"));
   EXPECT_THAT(names, Contains("BM_SWISSMAP_InsertHit_Hot<::absl::flat_hash_set,"
                               " 4>/set_size:64/density:0"));
+}
+
+TEST(SwissmapBenchmarkTest, EstimateSetsBytesReflectsNodeOverhead) {
+  using FlatSet4 = absl::flat_hash_set<Value<4>, Hash, Eq>;
+  using NodeSet4 = absl::node_hash_set<Value<4>, Hash, Eq>;
+
+  std::vector<FlatSet4> flat_sets =
+      GenerateSets<FlatSet4>(16, 1024, Density::kMin);
+  std::vector<NodeSet4> node_sets =
+      GenerateSets<NodeSet4>(16, 1024, Density::kMin);
+
+  EXPECT_GT(internal::EstimateSetsBytes(node_sets),
+            internal::EstimateSetsBytes(flat_sets));
+}
+
+TEST(SwissmapBenchmarkTest, SharedLruCacheHitAndLruEvictionOrder) {
+  using FlatSet4 = absl::flat_hash_set<Value<4>, Hash, Eq>;
+
+  // First measure the size of one entry so we can pick a budget that fits 2
+  // entries but not 3.
+  const size_t single_entry_bytes = internal::EstimateSetsBytes(
+      GenerateSets<FlatSet4>(16, 256, Density::kMin));
+  ASSERT_GT(single_entry_bytes, 0);
+
+  // Budget fits ~2 entries, not 3.
+  const size_t max_bytes = single_entry_bytes * 5 / 2;
+  SharedSetsLruCache lru(max_bytes);
+  SetsCache<FlatSet4> sets_cache(&lru);
+
+  std::vector<FlatSet4>& sets_a =
+      sets_cache.GetGeneratedSets(16, 256, Density::kMin);
+  std::vector<FlatSet4>& sets_b =
+      sets_cache.GetGeneratedSets(32, 256, Density::kMin);
+  // Populate derived keys on B so we can deterministically tell when B is
+  // evicted (a fresh entry for B starts without derived keys).
+  std::vector<uint32_t>& non_existing_b = sets_cache.GetNonExistingKeys(sets_b);
+  EXPECT_THAT(non_existing_b, Not(IsEmpty()));
+  const size_t bytes_with_b_keys = lru.current_bytes();
+  EXPECT_GT(bytes_with_b_keys, internal::EstimateSetsBytes(sets_a) +
+                                   internal::EstimateSetsBytes(sets_b));
+  EXPECT_EQ(lru.entry_count(), 2);
+
+  // Repeated derived-key lookup hits the cache without double-counting bytes.
+  EXPECT_EQ(&sets_cache.GetNonExistingKeys(sets_b), &non_existing_b);
+  EXPECT_EQ(lru.current_bytes(), bytes_with_b_keys);
+
+  // Access A again -> A becomes MRU, B becomes LRU.
+  EXPECT_EQ(&sets_cache.GetGeneratedSets(16, 256, Density::kMin), &sets_a);
+  EXPECT_EQ(lru.entry_count(), 2);
+
+  // Insert C -> B should be evicted, while A and C remain cached.
+  std::vector<FlatSet4>& sets_c =
+      sets_cache.GetGeneratedSets(64, 256, Density::kMin);
+  EXPECT_EQ(lru.entry_count(), 2);
+  EXPECT_LE(lru.current_bytes(), max_bytes);
+  EXPECT_EQ(lru.current_bytes(), internal::EstimateSetsBytes(sets_a) +
+                                     internal::EstimateSetsBytes(sets_c));
+  EXPECT_EQ(&sets_cache.GetGeneratedSets(16, 256, Density::kMin), &sets_a);
+  EXPECT_EQ(&sets_cache.GetGeneratedSets(64, 256, Density::kMin), &sets_c);
+
+  // B was evicted, so re-requesting B creates a fresh entry without B's old
+  // derived keys (evicting A).
+  std::vector<FlatSet4>& sets_b2 =
+      sets_cache.GetGeneratedSets(32, 256, Density::kMin);
+  EXPECT_EQ(lru.entry_count(), 2);
+  EXPECT_EQ(lru.current_bytes(), internal::EstimateSetsBytes(sets_c) +
+                                     internal::EstimateSetsBytes(sets_b2));
+}
+
+TEST(SwissmapBenchmarkTest, SharedLruCacheEvictsAcrossSetTypes) {
+  using FlatSet4 = absl::flat_hash_set<Value<4>, Hash, Eq>;
+  using NodeSet64 = absl::node_hash_set<Value<64>, Hash, Eq>;
+
+  // Tiny budget so only the most recently accessed entry stays resident across
+  // distinct SetsCache<Set> instantiations.
+  SharedSetsLruCache lru(/*max_bytes=*/1);
+  SetsCache<FlatSet4> flat_cache(&lru);
+  SetsCache<NodeSet64> node_cache(&lru);
+
+  std::vector<FlatSet4>& flat_sets =
+      flat_cache.GetGeneratedSets(16, 256, Density::kMin);
+  EXPECT_EQ(lru.entry_count(), 1);
+  const size_t flat_bytes = lru.current_bytes();
+  EXPECT_GT(flat_bytes, 0);
+
+  // Populating derived keys on the active oversized entry keeps it pinned and
+  // accounts for the extra bytes.
+  std::vector<std::vector<uint32_t>>& ext_keys =
+      flat_cache.GetExtendedKeys(flat_sets);
+  EXPECT_THAT(ext_keys, Not(IsEmpty()));
+  EXPECT_EQ(lru.entry_count(), 1);
+  EXPECT_GT(lru.current_bytes(), flat_bytes);
+
+  // Accessing a different Set type evicts the FlatSet4 entry (including its
+  // derived keys) and keeps only the NodeSet64 entry.
+  std::vector<NodeSet64>& node_sets =
+      node_cache.GetGeneratedSets(16, 256, Density::kMin);
+  EXPECT_EQ(lru.entry_count(), 1);
+  EXPECT_EQ(lru.current_bytes(), internal::EstimateSetsBytes(node_sets));
 }
 }  // namespace fleetbench
