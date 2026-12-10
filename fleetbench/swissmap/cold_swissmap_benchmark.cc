@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -20,7 +22,6 @@
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_set.h"
-#include "absl/strings/string_view.h"
 #include "benchmark/benchmark.h"
 #include "fleetbench/common/common.h"
 #include "fleetbench/dynamic_registrar.h"
@@ -383,72 +384,82 @@ static void BM_SWISSMAP_InsertManyUnordered_Cold(benchmark::State& state) {
   }
 }
 
-void RegisterColdBenchmarks() {
-  std::vector<benchmark::internal::Benchmark*> benchmarks;
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindMiss_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindMiss_Cold, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertMiss_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertMiss_Cold, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertMiss, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertMiss, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindHit_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindHit_Cold, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertHit_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertHit_Cold, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_Iterate_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_Iterate_Cold, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks,
-                                  BM_SWISSMAP_InsertManyOrdered_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks,
-                                  BM_SWISSMAP_InsertManyOrdered_Cold, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks,
-                                  BM_SWISSMAP_InsertManyUnordered_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks,
-                                  BM_SWISSMAP_InsertManyUnordered_Cold, 64);
-  for (auto* benchmark : benchmarks) {
-    benchmark->ArgNames({"set_size", "density"});
-    // If UseExplicitIterationCounts() is false, then the code below is
-    // equivalent to:
-    //     benchmark->Ranges({
-    //         {1 << 4, 1 << 20},
-    //         {static_cast<int64_t>(Density::kMin),
-    //          static_cast<int64_t>(Density::kMax)},
-    //     });
-    // We cannot use the same approach if UseExplicitIterationCounts() is true
-    // because it is not possible to set different iteration counts for
-    // benchmarks that are part of the same family. We therefore manually do
-    // what `Ranges()` does, and register a separate benchmark for the special
-    // case for which we want to set an explicit iteration count.
-    for (int64_t set_size : {16, 64, 512, 4096, 32768, 262144, 1048576}) {
-      for (int64_t density = static_cast<int64_t>(Density::kMin);
-           density <= static_cast<int64_t>(Density::kMax); density++) {
-        if (UseExplicitIterationCounts() &&
-            absl::string_view(benchmark->GetName()) ==
-                "BM_SWISSMAP_InsertMiss<::absl::flat_hash_set, 64>" &&
-            set_size == 64 && density == static_cast<int64_t>(Density::kMin)) {
-          REGISTER_BENCHMARK_TEMPLATE(BM_SWISSMAP_InsertMiss,
-                                      ::absl::flat_hash_set, 64)
-              ->ArgNames({"set_size", "density"})
-              ->Args({set_size, density})
-              ->Iterations(kDefaultColdBenchmarkIterations);
-        } else {
-          benchmark->Args({set_size, density});
-        }
+namespace {
+
+// Registers all cold benchmarks for `(SetT, kValueSizeT)`, grouped by
+// `(kMinTotalBytes bucket, set_size, density)`.
+template <template <class...> class SetT, size_t kValueSizeT>
+void RegisterColdBenchmarksForSet() {
+  static constexpr std::array<int64_t, 7> kSetSizes = {
+      16, 64, 512, 4096, 32768, 262144, 1048576};
+  constexpr bool kIsDefaultInsertMissSet =
+      std::is_same_v<SetT<Value<kValueSizeT>, Hash, Eq>,
+                     absl::flat_hash_set<Value<64>, Hash, Eq>>;
+
+  // Benchmarks using kMinTotalBytes = 256 MiB.
+  for (int64_t set_size : kSetSizes) {
+    for (Density density : {Density::kMin, Density::kMax}) {
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_FindMiss_Cold",
+          BM_SWISSMAP_FindMiss_Cold<SetT, kValueSizeT>, set_size, density);
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_InsertMiss_Cold",
+          BM_SWISSMAP_InsertMiss_Cold<SetT, kValueSizeT>, set_size, density);
+      benchmark::Benchmark* insert_miss =
+          RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+              "BM_SWISSMAP_InsertMiss",
+              BM_SWISSMAP_InsertMiss<SetT, kValueSizeT>, set_size, density);
+      if (UseExplicitIterationCounts() && kIsDefaultInsertMissSet &&
+          set_size == 64 && density == Density::kMin) {
+        insert_miss->Iterations(kDefaultColdBenchmarkIterations);
       }
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_FindHit_Cold",
+          BM_SWISSMAP_FindHit_Cold<SetT, kValueSizeT>, set_size, density);
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_InsertHit_Cold",
+          BM_SWISSMAP_InsertHit_Cold<SetT, kValueSizeT>, set_size, density);
     }
   }
 
-  std::vector<benchmark::internal::Benchmark*> erase_insert_benchmarks;
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(erase_insert_benchmarks,
-                                  BM_SWISSMAP_EraseInsert_Cold, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(erase_insert_benchmarks,
-                                  BM_SWISSMAP_EraseInsert_Cold, 64);
-  for (auto* benchmark : erase_insert_benchmarks) {
-    benchmark->ArgNames({"set_size"})
-        ->Ranges({
-            {1 << 4, 1 << 20},
-        });
+  // Benchmarks using kMinTotalBytes = 128 MiB.
+  for (int64_t set_size : kSetSizes) {
+    for (Density density : {Density::kMin, Density::kMax}) {
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_Iterate_Cold",
+          BM_SWISSMAP_Iterate_Cold<SetT, kValueSizeT>, set_size, density);
+      // `BM_SWISSMAP_EraseInsert_Cold` always uses `Density::kMin`, so register
+      // it alongside the `kMin` 128 MiB benchmarks to share their cache entry.
+      if (density == Density::kMin) {
+        benchmark::RegisterBenchmark(
+            FormatSwissmapBenchmarkName<SetT, kValueSizeT>(
+                "BM_SWISSMAP_EraseInsert_Cold"),
+            BM_SWISSMAP_EraseInsert_Cold<SetT, kValueSizeT>)
+            ->ArgNames({"set_size"})
+            ->Arg(set_size);
+      }
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_InsertManyOrdered_Cold",
+          BM_SWISSMAP_InsertManyOrdered_Cold<SetT, kValueSizeT>, set_size,
+          density);
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_InsertManyUnordered_Cold",
+          BM_SWISSMAP_InsertManyUnordered_Cold<SetT, kValueSizeT>, set_size,
+          density);
+    }
   }
+}
+
+}  // namespace
+
+// Registers cold benchmarks grouped by `(SetT, kValueSizeT, kMinTotalBytes
+// bucket, set_size, density)` so benchmarks sharing a `SetsCache` entry run
+// back-to-back.
+void RegisterColdBenchmarks() {
+  RegisterColdBenchmarksForSet<absl::flat_hash_set, /*kValueSizeT=*/4>();
+  RegisterColdBenchmarksForSet<absl::node_hash_set, /*kValueSizeT=*/4>();
+  RegisterColdBenchmarksForSet<absl::flat_hash_set, /*kValueSizeT=*/64>();
+  RegisterColdBenchmarksForSet<absl::node_hash_set, /*kValueSizeT=*/64>();
 }
 
 class ColdBenchmarkRegisterer {

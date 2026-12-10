@@ -25,6 +25,7 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/container:node_hash_set",
         "@com_google_absl//absl/random",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_benchmark//:benchmark",
     ],
@@ -36,7 +37,13 @@ cc_test(
     srcs = ["swissmap_benchmark_test.cc"],
     deps = [
         ":swissmap_benchmark_lib",
+        "//fleetbench:dynamic_registrar",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_benchmark//:benchmark",
         "@com_google_googletest//:gtest_main",
     ],
 )

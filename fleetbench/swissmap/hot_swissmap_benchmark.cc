@@ -26,7 +26,6 @@
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_set.h"
 #include "absl/random/random.h"
-#include "absl/strings/string_view.h"
 #include "benchmark/benchmark.h"
 #include "fleetbench/common/common.h"
 #include "fleetbench/dynamic_registrar.h"
@@ -36,6 +35,9 @@
 namespace fleetbench {
 
 using ::benchmark::DoNotOptimize;
+
+constexpr benchmark::IterationCount kDefaultHotBenchmarkIterations =
+    100'000'000;
 
 // Measures the time it takes to `find` a non-existent element.
 //
@@ -552,57 +554,77 @@ void BM_SWISSMAP_StrDestructor(benchmark::State& state) {
   }
 }
 
-void RegisterHotBenchmarks() {
-  std::vector<benchmark::internal::Benchmark*> benchmarks;
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindMiss_Hot, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindMiss_Hot, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertMiss_Hot, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertMiss_Hot, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindHit_Hot, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_FindHit_Hot, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertHit_Hot, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertHit_Hot, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_Iterate_Hot, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_Iterate_Hot, 64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertManyOrdered_Hot,
-                                  4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks, BM_SWISSMAP_InsertManyOrdered_Hot,
-                                  64);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks,
-                                  BM_SWISSMAP_InsertManyUnordered_Hot, 4);
-  ADD_SWISSMAP_BENCHMARKS_TO_LIST(benchmarks,
-                                  BM_SWISSMAP_InsertManyUnordered_Hot, 64);
-  for (auto* benchmark : benchmarks) {
-    benchmark->ArgNames({"set_size", "density"});
-    // If UseExplicitIterationCounts() is false, then the code below is
-    // equivalent to:
-    //     benchmark->RangeMultiplier(2)->Ranges({
-    //         {1, 1 << 20},
-    //         {static_cast<int64_t>(Density::kMin),
-    //          static_cast<int64_t>(Density::kMax)},
-    //     });
-    // We cannot use the same approach if UseExplicitIterationCounts() is true
-    // because it is not possible to set different iteration counts for
-    // benchmarks that are part of the same family. We therefore manually do
-    // what `Ranges()` does, and register a separate benchmark for the special
-    // case for which we want to set an explicit iteration count.
-    for (int64_t set_size = 1; set_size <= (1 << 20); set_size *= 2) {
-      for (int64_t density = static_cast<int64_t>(Density::kMin);
-           density <= static_cast<int64_t>(Density::kMax); density++) {
-        if (UseExplicitIterationCounts() &&
-            absl::string_view(benchmark->GetName()) ==
-                "BM_SWISSMAP_InsertHit_Hot<::absl::flat_hash_set, 64>" &&
-            set_size == 64 && density == static_cast<int64_t>(Density::kMin)) {
-          REGISTER_BENCHMARK_TEMPLATE(BM_SWISSMAP_InsertHit_Hot,
-                                      ::absl::flat_hash_set, 64)
-              ->ArgNames({"set_size", "density"})
-              ->Args({set_size, density})
-              ->Iterations(100000000);
-        } else {
-          benchmark->Args({set_size, density});
-        }
+namespace {
+
+// Registers all `SetsCache`-backed hot benchmarks for `(SetT, kValueSizeT)`,
+// grouped by `(kMinTotalKeyCount bucket, set_size, density)`.
+template <template <class...> class SetT, size_t kValueSizeT>
+void RegisterHotBenchmarksForSet() {
+  constexpr bool kIsDefaultInsertHitSet =
+      std::is_same_v<SetT<Value<kValueSizeT>, Hash, Eq>,
+                     absl::flat_hash_set<Value<64>, Hash, Eq>>;
+
+  // Benchmarks using kMinTotalKeyCount = 64K.
+  for (int64_t set_size = 1; set_size <= (1 << 20); set_size *= 2) {
+    for (Density density : {Density::kMin, Density::kMax}) {
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_FindMiss_Hot",
+          BM_SWISSMAP_FindMiss_Hot<SetT, kValueSizeT>, set_size, density);
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_InsertMiss_Hot",
+          BM_SWISSMAP_InsertMiss_Hot<SetT, kValueSizeT>, set_size, density);
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_FindHit_Hot", BM_SWISSMAP_FindHit_Hot<SetT, kValueSizeT>,
+          set_size, density);
+      benchmark::Benchmark* insert_hit =
+          RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+              "BM_SWISSMAP_InsertHit_Hot",
+              BM_SWISSMAP_InsertHit_Hot<SetT, kValueSizeT>, set_size, density);
+      if (UseExplicitIterationCounts() && kIsDefaultInsertHitSet &&
+          set_size == 64 && density == Density::kMin) {
+        insert_hit->Iterations(kDefaultHotBenchmarkIterations);
       }
     }
+  }
+
+  // Benchmarks using kMinTotalKeyCount = 256K.
+  for (int64_t set_size = 1; set_size <= (1 << 20); set_size *= 2) {
+    for (Density density : {Density::kMin, Density::kMax}) {
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_Iterate_Hot", BM_SWISSMAP_Iterate_Hot<SetT, kValueSizeT>,
+          set_size, density);
+      RegisterSwissmapBenchmark<SetT, kValueSizeT>(
+          "BM_SWISSMAP_InsertManyOrdered_Hot",
+          BM_SWISSMAP_InsertManyOrdered_Hot<SetT, kValueSizeT>, set_size,
+          density);
+    }
+  }
+}
+
+}  // namespace
+
+void RegisterHotBenchmarks() {
+  // Group `SetsCache`-backed benchmarks by `(SetT, kValueSizeT,
+  // kMinTotalKeyCount bucket, set_size, density)` so benchmarks sharing a
+  // `SetsCache` entry run back-to-back.
+  RegisterHotBenchmarksForSet<absl::flat_hash_set, /*kValueSizeT=*/4>();
+  RegisterHotBenchmarksForSet<absl::node_hash_set, /*kValueSizeT=*/4>();
+  RegisterHotBenchmarksForSet<absl::flat_hash_set, /*kValueSizeT=*/64>();
+  RegisterHotBenchmarksForSet<absl::node_hash_set, /*kValueSizeT=*/64>();
+
+  std::vector<benchmark::Benchmark*> unordered_benchmarks;
+  ADD_SWISSMAP_BENCHMARKS_TO_LIST(unordered_benchmarks,
+                                  BM_SWISSMAP_InsertManyUnordered_Hot, 4);
+  ADD_SWISSMAP_BENCHMARKS_TO_LIST(unordered_benchmarks,
+                                  BM_SWISSMAP_InsertManyUnordered_Hot, 64);
+  for (benchmark::Benchmark* benchmark : unordered_benchmarks) {
+    benchmark->ArgNames({"set_size", "density"})
+        ->RangeMultiplier(2)
+        ->Ranges({
+            {1, 1 << 20},
+            {static_cast<int64_t>(Density::kMin),
+             static_cast<int64_t>(Density::kMax)},
+        });
   }
 
   std::vector<benchmark::internal::Benchmark*> erase_insert_benchmarks;

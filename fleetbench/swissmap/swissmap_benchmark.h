@@ -20,12 +20,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/node_hash_set.h"
 #include "absl/random/random.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "benchmark/benchmark.h"
 #include "fleetbench/common/common.h"
 
 namespace fleetbench {
@@ -376,6 +381,42 @@ struct Eq {
       function, ::absl::flat_hash_set, kValueSizeT));                      \
   benchmarks.push_back(REGISTER_BENCHMARK_TEMPLATE(                        \
       function, ::absl::node_hash_set, kValueSizeT));
+
+// Returns the stringified name of `SetT` used in registered benchmark names.
+// The leading `::` matches `ADD_SWISSMAP_BENCHMARKS_TO_LIST` and existing
+// benchmark filter regexes.
+template <template <class...> class SetT>
+constexpr absl::string_view GetSetTypeName() = delete;
+
+template <>
+constexpr absl::string_view GetSetTypeName<absl::flat_hash_set>() {
+  return "::absl::flat_hash_set";
+}
+
+template <>
+constexpr absl::string_view GetSetTypeName<absl::node_hash_set>() {
+  return "::absl::node_hash_set";
+}
+
+// Formats a Swissmap benchmark name as `fn_name<SetT, kValueSizeT>`.
+template <template <class...> class SetT, size_t kValueSizeT>
+std::string FormatSwissmapBenchmarkName(absl::string_view fn_name) {
+  return absl::StrCat(fn_name, "<", GetSetTypeName<SetT>(), ", ", kValueSizeT,
+                      ">");
+}
+
+// Registers a single Swissmap benchmark named `fn_name<SetT, kValueSizeT>`
+// parameterized by `(set_size, density)` and returns the registered benchmark.
+template <template <class...> class SetT, size_t kValueSizeT>
+benchmark::Benchmark* RegisterSwissmapBenchmark(absl::string_view fn_name,
+                                                void (*fn)(benchmark::State&),
+                                                int64_t set_size,
+                                                Density density) {
+  return benchmark::RegisterBenchmark(
+             FormatSwissmapBenchmarkName<SetT, kValueSizeT>(fn_name), fn)
+      ->ArgNames({"set_size", "density"})
+      ->Args({set_size, static_cast<int64_t>(density)});
+}
 
 }  // namespace fleetbench
 
