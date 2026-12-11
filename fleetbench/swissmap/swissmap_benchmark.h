@@ -523,12 +523,13 @@ std::vector<uint32_t> ToVector(const Set& set) {
 }
 
 template <class Set>
-std::vector<std::vector<uint32_t>> ToVectorRandomized(std::vector<Set> sets) {
+std::vector<std::vector<uint32_t>> ToVectorRandomized(
+    const std::vector<Set>& sets) {
   std::vector<std::vector<uint32_t>> output(sets.size());
   for (size_t i = 0; i != sets.size(); ++i) {
     std::vector<uint32_t> set_as_vector = ToVector(sets[i]);
     std::shuffle(set_as_vector.begin(), set_as_vector.end(), GetRNG());
-    output[i] = set_as_vector;
+    output[i] = std::move(set_as_vector);
   }
   return output;
 }
