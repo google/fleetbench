@@ -111,11 +111,24 @@ Set GenerateSet(size_t min_size, Density density) {
       // bucket count change because of resizing. We use the before and after
       // states for the max and min density, respectively.
       if (density == Density::kMax) {
-        Set empty;
-        output.swap(empty);
-        // Insert element one by one without reserve for faithful reconstruct.
-        for (auto& elem : unique_random_elements) {
-          output.insert(elem);
+        // Reconstruct the set as it was just before the resize. Because
+        // container capacity can vary slightly across instances (for example,
+        // due to sampling metadata changing allocator-upgraded capacity),
+        // retry reconstruction if it resizes early on the last few elements.
+        const size_t resized_bucket_count = output.bucket_count();
+        const size_t max_pre_resize_buckets =
+            bucket_count + (resized_bucket_count - bucket_count) / 2;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+          Set reconstructed;
+          // Insert elements one by one without reserve for faithful
+          // reconstruction.
+          for (const uint32_t e : unique_random_elements) {
+            reconstructed.insert(e);
+          }
+          if (reconstructed.bucket_count() <= max_pre_resize_buckets ||
+              attempt == 7) {
+            return reconstructed;
+          }
         }
       }
       return output;

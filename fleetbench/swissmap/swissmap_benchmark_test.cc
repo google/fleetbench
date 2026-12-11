@@ -116,11 +116,28 @@ TEST(SwissmapBenchmarkTest, HashEntropy) {
 TEST(SwissmapBenchmarkTest, Density) {
   auto set1 = GenerateSet<absl::flat_hash_set<Value<4>, Hash, Eq>>(
       1 << 10, Density::kMin);
-  EXPECT_LT(set1.load_factor(), 0.5);
-
   auto set2 = GenerateSet<absl::flat_hash_set<Value<4>, Hash, Eq>>(
       1 << 10, Density::kMax);
+
+  EXPECT_GT(set1.load_factor(), 0.0);
+  EXPECT_LT(set1.load_factor(), set2.load_factor());
   EXPECT_GT(set2.load_factor(), 0.8);
+
+  // Keys with bit 30 unset never occur in GenerateSet() outputs.
+  // set1 has just resized and should have headroom before the next resize.
+  const size_t set1_buckets = set1.bucket_count();
+  set1.insert(uint32_t{0});
+  EXPECT_EQ(set1.bucket_count(), set1_buckets);
+
+  // set2 is at maximum density; inserting a few more elements should trigger a
+  // resize and reduce its load factor.
+  const size_t set2_buckets = set2.bucket_count();
+  const float set2_load_factor = set2.load_factor();
+  for (uint32_t i = 0; i < 8 && set2.bucket_count() == set2_buckets; ++i) {
+    set2.insert(i);
+  }
+  EXPECT_GT(set2.bucket_count(), set2_buckets);
+  EXPECT_LT(set2.load_factor(), set2_load_factor);
 }
 
 TEST(SwissmapBenchmarkTest, GenerateSets) {
