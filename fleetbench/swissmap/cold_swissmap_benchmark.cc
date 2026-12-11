@@ -149,12 +149,20 @@ void LookupHit_Cold(benchmark::State& state, Lookup lookup) {
   auto& keys = sc.GetTransposedRandomizedKeys(sets);
   auto& n_sets_of_size = sc.GetNumSetsOfSize(sets);
 
-  int64_t warmup = 500;
+  // Warm up with at least 8M lookups so all set sizes perform consistent warmup
+  // work: small set sizes (with millions of sets) do not spend tens of seconds
+  // in warmup, and large set sizes (with few sets) still warm LLC/TLB state and
+  // avoid cache reuse across repetitions.
+  int64_t warmup_lookups = 8 << 20;
   while (true) {
     for (size_t i = 0; i != GetLargestSetSize(sets); ++i) {
-      if ((warmup-- <= 0) && !state.KeepRunningBatch(n_sets_of_size[i + 1]))
+      const size_t batch_size = n_sets_of_size[i + 1];
+      if (warmup_lookups > 0) {
+        warmup_lookups -= static_cast<int64_t>(batch_size);
+      } else if (!state.KeepRunningBatch(batch_size)) {
         return;
-      for (size_t j = 0; j < n_sets_of_size[i + 1]; ++j) {
+      }
+      for (size_t j = 0; j < batch_size; ++j) {
         lookup(&sets[j], keys[i * sets.size() + j]);
       }
     }
